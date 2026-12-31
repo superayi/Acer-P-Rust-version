@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -165,6 +166,8 @@ pub enum AppCommand {
     SetGameSyncEnabled(bool),
     UpsertGameProfile(GameProfile),
     RemoveGameProfile(String),
+    RefreshTelemetry,
+    PowerLineChanged,
     ResumeFromSleep,
     Shutdown,
 }
@@ -176,11 +179,12 @@ pub fn map_rgb_speed(slider_pct: u8) -> u8 {
 pub fn spawn_backend(
     state: Arc<Mutex<AppState>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
+    is_dashboard_open: Arc<AtomicBool>,
     on_state_changed: Arc<dyn Fn() + Send + Sync>,
 ) -> Sender<AppCommand> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut worker = BackendWorker::new(state, tray, on_state_changed);
+        let mut worker = BackendWorker::new(state, tray, is_dashboard_open, on_state_changed);
         worker.initialize();
         worker.run_loop(rx);
     });
@@ -191,11 +195,13 @@ struct BackendWorker {
     wmi: WmiController,
     state: Arc<Mutex<AppState>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
+    is_dashboard_open: Arc<AtomicBool>,
     on_state_changed: Arc<dyn Fn() + Send + Sync>,
     debouncer: PowerLineDebouncer,
     last_curve_cpu: i32,
     last_curve_gpu: i32,
-    battery_watchdog_ticks: u8,
+    last_battery_watchdog: Instant,
+    last_tooltip: String,
     is_game_sync_overriding: bool,
     active_game_exe: Option<String>,
     pre_game_snapshot: Option<DashboardSnapshot>,
@@ -205,17 +211,20 @@ impl BackendWorker {
     fn new(
         state: Arc<Mutex<AppState>>,
         tray: Arc<Mutex<Option<TrayHandle>>>,
+        is_dashboard_open: Arc<AtomicBool>,
         on_state_changed: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
             wmi: WmiController::new(),
             state,
             tray,
+            is_dashboard_open,
             on_state_changed,
             debouncer: PowerLineDebouncer::default(),
             last_curve_cpu: -1,
             last_curve_gpu: -1,
-            battery_watchdog_ticks: 0,
+            last_battery_watchdog: Instant::now(),
+            last_tooltip: String::new(),
             is_game_sync_overriding: false,
             active_game_exe: None,
             pre_game_snapshot: None,
@@ -223,7 +232,32 @@ impl BackendWorker {
     }
 
     fn notify_ui(&self) {
-        (self.on_state_changed)();
+        if self.is_dashboard_open.load(Ordering::Relaxed) {
+            (self.on_state_changed)();
+        }
+    }
+
+    fn telemetry_interval(&self) -> Duration {
+        if self.is_dashboard_open.load(Ordering::Relaxed) {
+            return Duration::from_secs(2);
+        }
+        let curve_active = self
+            .state
+            .lock()
+            .map(|st| st.fan_curve_enabled && st.fan_mode == 0x03)
+            .unwrap_or(false);
+        if curve_active {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    fn game_sync_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.game_sync.enabled && !st.game_sync.profiles.is_empty())
+            .unwrap_or(false)
     }
 
     fn initialize(&mut self) {
@@ -290,6 +324,7 @@ impl BackendWorker {
 
         self.poll_telemetry();
         self.notify_ui();
+        system::trim_working_set();
     }
 
     fn run_loop(&mut self, rx: Receiver<AppCommand>) {
@@ -297,29 +332,50 @@ impl BackendWorker {
         let mut last_game_sync = Instant::now();
 
         loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
+            let now = Instant::now();
+            let mut next_wake = last_telemetry + self.telemetry_interval();
+            if self.game_sync_active() {
+                let next_gs = last_game_sync + Duration::from_secs(3);
+                if next_gs < next_wake {
+                    next_wake = next_gs;
+                }
+            }
+            let wait = next_wake.saturating_duration_since(now);
+
+            match rx.recv_timeout(wait) {
                 Ok(AppCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(cmd) => {
-                    self.handle_command(cmd);
+                    let mut should_exit = false;
+                    self.handle_command(cmd, &mut last_telemetry);
+                    while let Ok(next_cmd) = rx.try_recv() {
+                        if matches!(next_cmd, AppCommand::Shutdown) {
+                            should_exit = true;
+                            break;
+                        }
+                        self.handle_command(next_cmd, &mut last_telemetry);
+                    }
+                    if should_exit {
+                        break;
+                    }
                     self.notify_ui();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
 
-            if last_telemetry.elapsed() >= Duration::from_secs(2) {
+            if last_telemetry.elapsed() >= self.telemetry_interval() {
                 last_telemetry = Instant::now();
                 self.poll_telemetry();
                 self.notify_ui();
             }
 
-            if last_game_sync.elapsed() >= Duration::from_secs(3) {
+            if self.game_sync_active() && last_game_sync.elapsed() >= Duration::from_secs(3) {
                 last_game_sync = Instant::now();
                 self.poll_game_sync();
             }
         }
     }
 
-    fn handle_command(&mut self, cmd: AppCommand) {
+    fn handle_command(&mut self, cmd: AppCommand, last_telemetry: &mut Instant) {
         match cmd {
             AppCommand::SetPowerMode(mode) => self.apply_power_mode(mode, true),
             AppCommand::SetAutoPowerAc(idx) => {
@@ -553,6 +609,13 @@ impl BackendWorker {
                     self.restore_snapshot(&snap, false);
                 }
             }
+            AppCommand::RefreshTelemetry => {
+                self.poll_telemetry();
+                *last_telemetry = Instant::now();
+            }
+            AppCommand::PowerLineChanged => {
+                self.check_power_line(true);
+            }
             AppCommand::ResumeFromSleep => self.resync_after_resume(),
             AppCommand::Shutdown => {}
         }
@@ -609,45 +672,67 @@ impl BackendWorker {
         }
     }
 
-    fn poll_telemetry(&mut self) {
+    fn check_power_line(&mut self, confirm_with_recheck: bool) -> Option<bool> {
         let prev_plugged = self.debouncer.current;
-        let confirmed = self.debouncer.update(power::get_power_line_status());
+        let mut confirmed = self.debouncer.update(power::get_power_line_status());
+        if confirm_with_recheck && confirmed == prev_plugged {
+            thread::sleep(Duration::from_millis(150));
+            confirmed = self.debouncer.update(power::get_power_line_status());
+        }
         if confirmed != prev_plugged
             && let Some(plugged_in) = confirmed
         {
             self.apply_power_rules(plugged_in);
         }
+        if let Ok(mut st) = self.state.lock() {
+            st.is_plugged_in = confirmed;
+        }
+        confirmed
+    }
+
+    fn poll_telemetry(&mut self) {
+        let confirmed = self.check_power_line(false);
+        let dashboard_open = self.is_dashboard_open.load(Ordering::Relaxed);
 
         let cpu_temp = self.wmi.cpu_temp();
         let gpu_temp = self.wmi.gpu_temp();
-        let cpu_rpm = self.wmi.cpu_fan_rpm();
-        let gpu_rpm = self.wmi.gpu_fan_rpm();
+        // Skip fan RPM WMI calls while hidden in the tray since RPM is only shown on the dashboard.
+        let (cpu_rpm, gpu_rpm) = if dashboard_open {
+            (self.wmi.cpu_fan_rpm(), self.wmi.gpu_fan_rpm())
+        } else {
+            (0, 0)
+        };
 
         let (batt_supported, batt_enabled) = if let Ok(mut st) = self.state.lock() {
             st.cpu_temp = cpu_temp;
             st.gpu_temp = gpu_temp;
-            st.cpu_rpm = cpu_rpm;
-            st.gpu_rpm = gpu_rpm;
+            if dashboard_open {
+                st.cpu_rpm = cpu_rpm;
+                st.gpu_rpm = gpu_rpm;
+            }
             st.is_plugged_in = confirmed;
             (st.battery_control_supported, st.battery_limit_enabled)
         } else {
             (false, false)
         };
 
-        // Update system tray hover tooltip
+        // Update system tray hover tooltip only when text actually changed.
         let cpu_txt = if cpu_temp > 0 { format!("{cpu_temp}°C") } else { "N/A".into() };
         let gpu_txt = if gpu_temp > 0 { format!("{gpu_temp}°C") } else { "N/A".into() };
-        if let Ok(guard) = self.tray.lock()
-            && let Some(tray) = guard.as_ref()
-        {
-            tray.update_tooltip(format!("Predator Control\nCPU: {cpu_txt}  GPU: {gpu_txt}"));
+        let tip = format!("Predator Control\nCPU: {cpu_txt}  GPU: {gpu_txt}");
+        if tip != self.last_tooltip {
+            self.last_tooltip = tip.clone();
+            if let Ok(guard) = self.tray.lock()
+                && let Some(tray) = guard.as_ref()
+            {
+                tray.update_tooltip(tip);
+            }
         }
 
         self.apply_fan_curve();
 
-        self.battery_watchdog_ticks = self.battery_watchdog_ticks.wrapping_add(1);
-        if self.battery_watchdog_ticks >= 15 {
-            self.battery_watchdog_ticks = 0;
+        if self.last_battery_watchdog.elapsed() >= Duration::from_secs(30) {
+            self.last_battery_watchdog = Instant::now();
             if batt_supported && batt_enabled && self.wmi.get_battery_charge_limit() == Some(false) {
                 let _ = self.wmi.set_battery_charge_limit(true);
             }

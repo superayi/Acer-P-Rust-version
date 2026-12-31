@@ -38,10 +38,14 @@ pub enum ActivityIcon {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+    let mut fonts = FontDefinitions::empty();
 
-    let regular = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf");
-    let bold = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf");
+    let regular = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"))
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\tahoma.ttf"));
+    let bold = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arialbd.ttf"));
+    let mono = std::fs::read(r"C:\Windows\Fonts\consola.ttf");
 
     if let Ok(bytes) = regular {
         fonts
@@ -51,7 +55,7 @@ pub fn install_fonts(ctx: &egui::Context) {
             .families
             .entry(FontFamily::Proportional)
             .or_default()
-            .insert(0, "segoe_ui".to_owned());
+            .push("segoe_ui".to_owned());
     }
 
     if let Ok(bytes) = bold {
@@ -63,17 +67,29 @@ pub fn install_fonts(ctx: &egui::Context) {
             .entry(FontFamily::Name("bold".into()))
             .or_default()
             .push("segoe_ui_bold".to_owned());
-    } else {
-        let fallback = fonts
-            .families
-            .get(&FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
+    } else if fonts.font_data.contains_key("segoe_ui") {
         fonts
             .families
             .entry(FontFamily::Name("bold".into()))
             .or_default()
-            .extend(fallback);
+            .push("segoe_ui".to_owned());
+    }
+
+    if let Ok(bytes) = mono {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("consolas".to_owned());
+    } else if fonts.font_data.contains_key("segoe_ui") {
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("segoe_ui".to_owned());
     }
 
     ctx.set_fonts(fonts);

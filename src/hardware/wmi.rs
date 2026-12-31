@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
@@ -112,11 +113,26 @@ pub fn build_kb_timeout_set_input(hotkey_id: u8, brightness: u8, off_after_30s: 
         | (timeout_seconds << 40)
 }
 
+#[derive(Default)]
+struct WmiClassCache {
+    path: Option<BSTR>,
+    class_def: Option<IWbemClassObject>,
+    method_in_defs: HashMap<String, Option<IWbemClassObject>>,
+}
+
+impl WmiClassCache {
+    fn clear(&mut self) {
+        self.path = None;
+        self.class_def = None;
+        self.method_in_defs.clear();
+    }
+}
+
 pub struct WmiController {
     services: Option<IWbemServices>,
-    gaming_path: Option<BSTR>,
-    apge_path: Option<BSTR>,
-    battery_path: Option<BSTR>,
+    gaming_cache: WmiClassCache,
+    apge_cache: WmiClassCache,
+    battery_cache: WmiClassCache,
     kb_hotkey_id: Option<u8>,
     kb_hotkey_resolved: bool,
     pub rgb: RgbState,
@@ -129,9 +145,9 @@ impl WmiController {
         init_com_once();
         Self {
             services: None,
-            gaming_path: None,
-            apge_path: None,
-            battery_path: None,
+            gaming_cache: WmiClassCache::default(),
+            apge_cache: WmiClassCache::default(),
+            battery_cache: WmiClassCache::default(),
             kb_hotkey_id: None,
             kb_hotkey_resolved: false,
             rgb: RgbState::default(),
@@ -142,9 +158,9 @@ impl WmiController {
 
     pub fn reset_connection(&mut self) {
         self.services = None;
-        self.gaming_path = None;
-        self.apge_path = None;
-        self.battery_path = None;
+        self.gaming_cache.clear();
+        self.apge_cache.clear();
+        self.battery_cache.clear();
     }
 
     fn ensure_services(&mut self) -> windows::core::Result<IWbemServices> {
@@ -186,10 +202,10 @@ impl WmiController {
     fn resolve_instance_path(
         &mut self,
         class_name: &str,
-        cache_slot: fn(&mut Self) -> &mut Option<BSTR>,
+        cache_slot: fn(&mut Self) -> &mut WmiClassCache,
     ) -> windows::core::Result<(IWbemServices, BSTR)> {
         let svc = self.ensure_services()?;
-        if let Some(path) = cache_slot(self).clone() {
+        if let Some(path) = cache_slot(self).path.clone() {
             return Ok((svc, path));
         }
 
@@ -223,41 +239,59 @@ impl WmiController {
         let path_str = variant_to_bstr(&relpath).ok_or_else(|| {
             windows::core::Error::from_hresult(windows::core::HRESULT(-2147217407))
         })?;
-        *cache_slot(self) = Some(path_str.clone());
+        cache_slot(self).path = Some(path_str.clone());
         Ok((svc, path_str))
     }
 
     fn exec_method(
         &mut self,
         class_name: &str,
-        cache_slot: fn(&mut Self) -> &mut Option<BSTR>,
+        cache_slot: fn(&mut Self) -> &mut WmiClassCache,
         method_name: &str,
         set_params: impl FnOnce(&IWbemClassObject) -> windows::core::Result<()>,
     ) -> windows::core::Result<IWbemClassObject> {
         let (svc, inst_path) = self.resolve_instance_path(class_name, cache_slot)?;
 
-        let mut class_def = None;
-        if let Err(err) = unsafe {
-            svc.GetObject(
-                &BSTR::from(class_name),
-                Default::default(),
-                None,
-                Some(&mut class_def),
-                None,
-            )
-        } {
-            self.reset_connection();
-            return Err(err);
-        }
-        let class_def = class_def.ok_or_else(|| {
-            windows::core::Error::from_hresult(windows::core::HRESULT(-2147217406))
-        })?;
+        // Reuse cached WMI method input definition to avoid GetObject + GetMethod IPC every poll.
+        let in_def = if let Some(cached) = cache_slot(self).method_in_defs.get(method_name) {
+            cached.clone()
+        } else {
+            let class_def = if let Some(cd) = cache_slot(self).class_def.clone() {
+                cd
+            } else {
+                let mut cd = None;
+                if let Err(err) = unsafe {
+                    svc.GetObject(
+                        &BSTR::from(class_name),
+                        Default::default(),
+                        None,
+                        Some(&mut cd),
+                        None,
+                    )
+                } {
+                    self.reset_connection();
+                    return Err(err);
+                }
+                let cd = cd.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::core::HRESULT(-2147217406))
+                })?;
+                cache_slot(self).class_def = Some(cd.clone());
+                cd
+            };
 
-        let method_h = HSTRING::from(method_name);
-        let mut in_def = None;
-        unsafe {
-            class_def.GetMethod(&method_h, 0, &mut in_def, ptr::null_mut())?;
-        }
+            let method_h = HSTRING::from(method_name);
+            let mut def = None;
+            if let Err(err) =
+                unsafe { class_def.GetMethod(&method_h, 0, &mut def, ptr::null_mut()) }
+            {
+                self.reset_connection();
+                return Err(err);
+            }
+            cache_slot(self)
+                .method_in_defs
+                .insert(method_name.to_owned(), def.clone());
+            def
+        };
 
         let in_inst = if let Some(def) = in_def {
             let inst = unsafe { def.SpawnInstance(0)? };
@@ -293,7 +327,7 @@ impl WmiController {
         let out = self
             .exec_method(
                 "AcerGamingFunction",
-                |s| &mut s.gaming_path,
+                |s| &mut s.gaming_cache,
                 method,
                 |in_obj| put_u64(in_obj, w!("gmInput"), input),
             )
@@ -305,7 +339,7 @@ impl WmiController {
         let out = self
             .exec_method(
                 "AcerGamingFunction",
-                |s| &mut s.gaming_path,
+                |s| &mut s.gaming_cache,
                 method,
                 |in_obj| put_u32(in_obj, w!("gmInput"), input),
             )
@@ -316,7 +350,7 @@ impl WmiController {
     fn send_gaming_led_bytes(&mut self, payload: &[u8; 16]) -> bool {
         let Ok(out) = self.exec_method(
             "AcerGamingFunction",
-            |s| &mut s.gaming_path,
+            |s| &mut s.gaming_cache,
             "SetGamingKBBacklight",
             |in_obj| put_u8_array(in_obj, w!("gmInput"), payload),
         ) else {
@@ -433,7 +467,7 @@ impl WmiController {
     pub fn get_keyboard_backlight_timeout_state(&mut self) -> Option<BacklightTimeoutState> {
         let hotkey_id = self.get_keyboard_hotkey_id()?;
         let out = self
-            .exec_method("APGeAction", |s| &mut s.apge_path, "GetFunction", |in_obj| {
+            .exec_method("APGeAction", |s| &mut s.apge_cache, "GetFunction", |in_obj| {
                 put_u32(in_obj, w!("uiInput"), build_kb_timeout_get_input(hotkey_id))
             })
             .ok()?;
@@ -458,7 +492,7 @@ impl WmiController {
         };
 
         let Ok(out) =
-            self.exec_method("APGeAction", |s| &mut s.apge_path, "SetFunction", |in_obj| {
+            self.exec_method("APGeAction", |s| &mut s.apge_cache, "SetFunction", |in_obj| {
                 put_u64(
                     in_obj,
                     w!("uiInput"),
@@ -473,7 +507,7 @@ impl WmiController {
     }
 
     pub fn is_battery_control_supported(&mut self) -> bool {
-        self.resolve_instance_path("BatteryControl", |s| &mut s.battery_path)
+        self.resolve_instance_path("BatteryControl", |s| &mut s.battery_cache)
             .is_ok()
     }
 
@@ -481,7 +515,7 @@ impl WmiController {
         let out = self
             .exec_method(
                 "BatteryControl",
-                |s| &mut s.battery_path,
+                |s| &mut s.battery_cache,
                 "GetBatteryHealthControlStatus",
                 |in_obj| put_u8(in_obj, w!("uBatteryNo"), 1),
             )
@@ -494,7 +528,7 @@ impl WmiController {
         let reserved = [0u8; 5];
         let Ok(out) = self.exec_method(
             "BatteryControl",
-            |s| &mut s.battery_path,
+            |s| &mut s.battery_cache,
             "SetBatteryHealthControl",
             |in_obj| {
                 put_u8(in_obj, w!("uBatteryNo"), 1)?;

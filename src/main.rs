@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{self, Write};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use predator_control_rs::backend::{spawn_backend, AppState};
+use predator_control_rs::backend::{spawn_backend, AppCommand, AppState};
 use predator_control_rs::hardware::{display, power, wmi::WmiController};
 use predator_control_rs::system;
 use predator_control_rs::tray::{spawn_tray_thread, TrayHandle};
@@ -19,12 +20,15 @@ fn main() {
         return;
     }
 
-    let _instance_guard = match system::acquire_single_instance() {
+    let start_hidden = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("-hidden") || a.eq_ignore_ascii_case("--hidden"));
+
+    let _instance_guard = match system::acquire_single_instance(!start_hidden) {
         Some(g) => g,
         None => return,
     };
 
-    let start_hidden = args.iter().any(|a| a == "-hidden");
     let state = Arc::new(Mutex::new(AppState::default()));
     let signals = Arc::new(SharedWindowSignals::new());
     let tray_slot: Arc<Mutex<Option<TrayHandle>>> = Arc::new(Mutex::new(None));
@@ -33,6 +37,7 @@ fn main() {
     let cmd_tx = spawn_backend(
         Arc::clone(&state),
         Arc::clone(&tray_slot),
+        Arc::clone(&signals.is_window_open),
         Arc::new(move || repaint_signals.request_repaint()),
     );
 
@@ -48,12 +53,59 @@ fn main() {
         *guard = Some(tray_handle);
     }
 
+    // Create the dashboard GUI window strictly on demand and destroy it (along with its
+    // OpenGL context, textures, and fonts) whenever closed back to the system tray.
+    let mut show_now = !start_hidden;
+    loop {
+        if !show_now && !signals.wait_until_show_or_exit() {
+            break;
+        }
+        if signals.exit_requested.load(Ordering::SeqCst) {
+            break;
+        }
+
+        signals.show_requested.store(false, Ordering::SeqCst);
+        signals.set_window_open(true);
+        let _ = cmd_tx.send(AppCommand::RefreshTelemetry);
+
+        run_dashboard_window(
+            Arc::clone(&state),
+            cmd_tx.clone(),
+            Arc::clone(&signals),
+            Arc::clone(&tray_slot),
+        );
+
+        signals.clear_window();
+        // Pump winit's deferred DESTROY_MSG_ID so the Win32 window closes immediately.
+        system::drain_thread_messages();
+        system::trim_working_set();
+
+        if signals.exit_requested.load(Ordering::SeqCst) {
+            break;
+        }
+        show_now = signals.show_requested.swap(false, Ordering::SeqCst);
+    }
+
+    let _ = cmd_tx.send(AppCommand::Shutdown);
+    if let Ok(guard) = tray_slot.lock()
+        && let Some(tray) = guard.as_ref()
+    {
+        tray.shutdown();
+    }
+}
+
+fn run_dashboard_window(
+    state: Arc<Mutex<AppState>>,
+    cmd_tx: std::sync::mpsc::Sender<AppCommand>,
+    signals: Arc<SharedWindowSignals>,
+    tray_slot: Arc<Mutex<Option<TrayHandle>>>,
+) {
     let icon_rgba = load_icon_rgba();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Predator Control")
-        .with_inner_size([760.0, 540.0])
-        .with_min_inner_size([660.0, 470.0])
-        .with_visible(!start_hidden)
+        .with_inner_size([760.0, 570.0])
+        .with_min_inner_size([660.0, 490.0])
+        .with_visible(true)
         .with_decorations(false)
         .with_resizable(true);
 
@@ -67,6 +119,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport,
+        run_and_return: true,
+        centered: true,
         ..Default::default()
     };
 
@@ -80,7 +134,6 @@ fn main() {
                 cmd_tx,
                 signals,
                 tray_slot,
-                start_hidden,
                 icon_rgba,
             )))
         }),

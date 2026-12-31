@@ -11,12 +11,15 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, RegisterWindowMessageW, HWND_BROADCAST,
+    DispatchMessageW, PeekMessageW, PostMessageW, RegisterWindowMessageW, TranslateMessage,
+    HWND_BROADCAST, MSG, PM_REMOVE, WM_QUIT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -41,18 +44,20 @@ pub fn show_me_message_id() -> u32 {
 }
 
 /// Acquires the single-instance mutex. If another Rust instance is already running,
-/// broadcasts WM_SHOWME to focus it and returns None.
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+/// optionally broadcasts WM_SHOWME to focus it and returns None.
+pub fn acquire_single_instance(show_existing: bool) -> Option<SingleInstanceGuard> {
     let handle = unsafe {
         CreateMutexW(None, false, w!("PredatorControlRs_Unique_System_Mutex"))
     }
     .ok()?;
 
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let msg = show_me_message_id();
-        if msg != 0 {
-            unsafe {
-                let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+        if show_existing {
+            let msg = show_me_message_id();
+            if msg != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+                }
             }
         }
         unsafe {
@@ -268,6 +273,28 @@ pub fn browse_for_executable() -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
     } else {
         None
+    }
+}
+
+/// Drains any pending Win32 messages on the current thread (for example, `winit`'s
+/// deferred `DESTROY_MSG_ID` posted during `Window::drop` after `run_app_on_demand` exits).
+pub fn drain_thread_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message != WM_QUIT {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// Hints Windows to trim unused pages from this process's working set immediately.
+/// Safe to call when hiding to the system tray to minimize resident RAM footprint.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

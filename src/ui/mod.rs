@@ -12,22 +12,25 @@ use eframe::egui::{
     Vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    IsIconic, IsWindowVisible, MsgWaitForMultipleObjects, PostMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, HWND_TOP, QS_ALLINPUT, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_RESTORE, SW_SHOW, WM_CLOSE,
 };
 
 use crate::backend::{AppCommand, AppState, RGB_MODE_NAMES};
+use crate::system;
 use crate::tray::TrayHandle;
 use crate::ui::fan_curve_ui::FanCurvePane;
 use crate::ui::game_sync_ui::GameSyncPane;
 use crate::ui::widgets::{
-    activity_bar_button, apply_vscode_theme, bold_font, color_swatch_button, hairline_divider,
-    metric_box, panel_box, section_title, setting_row, temp_color, vscode_button,
-    vscode_primary_button, vscode_slider, vscode_toggle, ActivityIcon, BG_CHROME, BG_EDITOR,
-    BG_INPUT, BORDER_CONTROL, BORDER_HAIRLINE, CPU_COLOR, GPU_COLOR, STATUS_GREEN, STATUS_RED,
-    STATUS_YELLOW, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, VSCODE_BLUE_BRIGHT,
+    activity_bar_button, apply_vscode_theme, color_swatch_button, hairline_divider, metric_box,
+    panel_box, section_title, setting_row, temp_color, vscode_button, vscode_primary_button,
+    vscode_slider, vscode_toggle, ActivityIcon, BG_CHROME, BG_EDITOR, BG_INPUT, BORDER_CONTROL,
+    BORDER_HAIRLINE, CPU_COLOR, GPU_COLOR, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const AC_POWER_LABELS: [&str; 5] = ["Don't Change", "Quiet", "Balanced", "Perf", "Turbo"];
@@ -73,11 +76,43 @@ impl WorkbenchTab {
     }
 }
 
+struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Self {
+        let handle = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+        Self(handle)
+    }
+
+    fn signal(&self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub struct SharedWindowSignals {
     pub show_requested: AtomicBool,
     pub exit_requested: AtomicBool,
+    pub is_window_open: Arc<AtomicBool>,
     hwnd_raw: AtomicUsize,
     pub egui_ctx: Mutex<Option<egui::Context>>,
+    wake_event: WakeEvent,
 }
 
 impl SharedWindowSignals {
@@ -85,8 +120,48 @@ impl SharedWindowSignals {
         Self {
             show_requested: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            is_window_open: Arc::new(AtomicBool::new(false)),
             hwnd_raw: AtomicUsize::new(0),
             egui_ctx: Mutex::new(None),
+            wake_event: WakeEvent::new(),
+        }
+    }
+
+    /// Sleeps in the OS kernel at 0% CPU while still pumping any Win32 thread messages
+    /// (so winit's utility window and deferred window destruction never stall).
+    /// Returns `true` if the dashboard should now be opened, or `false` if the app is exiting.
+    pub fn wait_until_show_or_exit(&self) -> bool {
+        while !self.show_requested.load(Ordering::SeqCst)
+            && !self.exit_requested.load(Ordering::SeqCst)
+        {
+            system::drain_thread_messages();
+            if self.show_requested.load(Ordering::SeqCst)
+                || self.exit_requested.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            if !self.wake_event.0.is_invalid() {
+                let handles = [self.wake_event.0];
+                unsafe {
+                    let _ = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        system::drain_thread_messages();
+        !self.exit_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn set_window_open(&self, open: bool) {
+        self.is_window_open.store(open, Ordering::SeqCst);
+    }
+
+    pub fn clear_window(&self) {
+        self.is_window_open.store(false, Ordering::SeqCst);
+        self.hwnd_raw.store(0, Ordering::SeqCst);
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = None;
         }
     }
 
@@ -99,15 +174,17 @@ impl SharedWindowSignals {
         (raw != 0).then_some(HWND(raw as *mut _))
     }
 
-    pub fn hide_window_native(&self) {
+    pub fn request_repaint(&self) {
+        if !self.is_window_open.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(hwnd) = self.hwnd() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            let visible_and_unminimized =
+                unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            if !visible_and_unminimized {
+                return;
             }
         }
-    }
-
-    pub fn request_repaint(&self) {
         if let Ok(guard) = self.egui_ctx.lock()
             && let Some(ctx) = guard.as_ref()
         {
@@ -117,6 +194,7 @@ impl SharedWindowSignals {
 
     pub fn request_show(&self) {
         self.show_requested.store(true, Ordering::SeqCst);
+        self.wake_event.signal();
         if let Some(hwnd) = self.hwnd() {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -140,12 +218,12 @@ impl SharedWindowSignals {
 
     pub fn request_exit(&self) {
         self.exit_requested.store(true, Ordering::SeqCst);
+        self.wake_event.signal();
         if let Some(hwnd) = self.hwnd() {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        self.request_repaint();
 
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(250));
@@ -165,8 +243,6 @@ pub struct PredatorApp {
     cmd_tx: Sender<AppCommand>,
     signals: Arc<SharedWindowSignals>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
-    start_hidden: bool,
-    applied_initial_visibility: bool,
     really_closing: bool,
     icon_texture: Option<egui::TextureHandle>,
 
@@ -196,7 +272,6 @@ impl PredatorApp {
         cmd_tx: Sender<AppCommand>,
         signals: Arc<SharedWindowSignals>,
         tray: Arc<Mutex<Option<TrayHandle>>>,
-        start_hidden: bool,
         icon_rgba: Option<(Vec<u8>, u32, u32)>,
     ) -> Self {
         apply_vscode_theme(&cc.egui_ctx);
@@ -223,8 +298,6 @@ impl PredatorApp {
             cmd_tx,
             signals,
             tray,
-            start_hidden,
-            applied_initial_visibility: false,
             really_closing: false,
             icon_texture,
             active_tab: WorkbenchTab::Performance,
@@ -245,12 +318,11 @@ impl PredatorApp {
         }
     }
 
-    fn hide_to_tray(&self, ctx: &egui::Context) {
-        if self.signals.hwnd().is_some() {
-            self.signals.hide_window_native();
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
+    fn close_to_tray(&mut self, ctx: &egui::Context) {
+        self.really_closing = true;
+        self.signals.clear_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
     }
 
     fn show_performance_tab(&mut self, ui: &mut Ui, snap: &AppState) {
@@ -677,6 +749,7 @@ impl eframe::App for PredatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.signals.exit_requested.load(Ordering::SeqCst) && !self.really_closing {
             self.really_closing = true;
+            self.signals.clear_window();
             let _ = self.cmd_tx.send(AppCommand::Shutdown);
             if let Ok(guard) = self.tray.lock()
                 && let Some(tray) = guard.as_ref()
@@ -693,16 +766,9 @@ impl eframe::App for PredatorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        if !self.applied_initial_visibility {
-            self.applied_initial_visibility = true;
-            if self.start_hidden {
-                self.hide_to_tray(ctx);
-            }
-        }
-
         if ctx.input(|i| i.viewport().close_requested()) && !self.really_closing {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
+            self.close_to_tray(ctx);
+            return;
         }
 
         let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -800,7 +866,7 @@ impl eframe::App for PredatorApp {
                             Stroke::new(1.2_f32, x_col),
                         );
                         if close_resp.on_hover_text("Hide to system tray").clicked() {
-                            self.hide_to_tray(ctx);
+                            self.close_to_tray(ctx);
                         }
 
                         // Minimize
@@ -915,93 +981,13 @@ impl eframe::App for PredatorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_EDITOR).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                // Editor Tab Strip (32px)
-                let (tab_bar_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 32.0),
-                    Sense::hover(),
-                );
-                ui.painter().rect_filled(tab_bar_rect, 0.0, BG_CHROME);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(tab_bar_rect.left(), tab_bar_rect.bottom() - 0.5),
-                        Pos2::new(tab_bar_rect.right(), tab_bar_rect.bottom() - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, BORDER_HAIRLINE),
-                );
-
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tab_bar_rect), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for tab in WorkbenchTab::ALL {
-                            let is_active = self.active_tab == tab;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(112.0, 32.0), Sense::click());
-                            if is_active {
-                                ui.painter().rect_filled(r, 0.0, BG_EDITOR);
-                                // Signature VS Code 1px/2px blue top accent bar on active tab
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 2.0)),
-                                    0.0,
-                                    VSCODE_BLUE_BRIGHT,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(16, 16, 20));
-                            }
-                            ui.painter().line_segment(
-                                [Pos2::new(r.right() - 0.5, r.top()), Pos2::new(r.right() - 0.5, r.bottom())],
-                                Stroke::new(1.0_f32, BORDER_HAIRLINE),
-                            );
-                            ui.painter().text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                tab.title(),
-                                if is_active {
-                                    bold_font(11.5)
-                                } else {
-                                    FontId::proportional(11.5)
-                                },
-                                if is_active { TEXT_PRIMARY } else { TEXT_MUTED },
-                            );
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                self.active_tab = tab;
-                            }
-                        }
-                    });
-                });
-
-                // Breadcrumb row
+                // Scrollable editor body (navigation is handled solely by the left Activity Bar)
                 egui::Frame::new()
                     .fill(BG_EDITOR)
                     .inner_margin(Margin {
                         left: 14,
                         right: 14,
-                        top: 6,
-                        bottom: 4,
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(egui::RichText::new("Predator Control").size(11.0).color(TEXT_MUTED));
-                            ui.label(egui::RichText::new("›").size(11.0).color(TEXT_MUTED));
-                            ui.label(egui::RichText::new("PHN16-71").size(11.0).color(TEXT_MUTED));
-                            ui.label(egui::RichText::new("›").size(11.0).color(TEXT_MUTED));
-                            ui.label(
-                                egui::RichText::new(self.active_tab.title())
-                                    .size(11.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                    });
-
-                // Scrollable editor body
-                egui::Frame::new()
-                    .fill(BG_EDITOR)
-                    .inner_margin(Margin {
-                        left: 14,
-                        right: 14,
-                        top: 4,
+                        top: 12,
                         bottom: 12,
                     })
                     .show(ui, |ui| {
